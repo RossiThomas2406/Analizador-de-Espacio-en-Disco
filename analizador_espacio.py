@@ -17,6 +17,7 @@ Para ver TODO el sistema (Windows, ProgramData, etc.) ejecutalo como administrad
 import ctypes
 import glob
 import heapq
+import json
 import os
 import shutil
 import stat
@@ -24,7 +25,7 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
 APP_TITLE = "Analizador de espacio en disco"
 
@@ -174,6 +175,70 @@ def delete_contents(path):
 
 
 # ----------------------------------------------------------------------------
+# Lista negra (carpetas excluidas del escaneo)
+# ----------------------------------------------------------------------------
+def _blacklist_config_path():
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "AnalizadorEspacio", "lista_negra.json")
+
+
+def normalize_blacklist_entry(raw):
+    """Normaliza una entrada de lista negra (ruta o nombre de carpeta)."""
+    entry = raw.strip().strip('"').strip("'")
+    if not entry:
+        return ""
+    if "\\" in entry or "/" in entry or (len(entry) >= 2 and entry[1] == ":"):
+        norm = os.path.normpath(entry)
+        # Mantener barra final solo si es raíz de unidad (ej. C:\)
+        if len(norm) == 2 and norm[1] == ":":
+            norm += "\\"
+        return norm
+    return entry
+
+
+def is_path_entry(entry):
+    return "\\" in entry or "/" in entry or (len(entry) >= 2 and entry[1] == ":")
+
+
+def compile_blacklist(entries):
+    """Prepara conjuntos O(1) para filtrar rutas exactas y nombres de carpeta."""
+    paths = set()
+    names = set()
+    for raw in entries or ():
+        entry = normalize_blacklist_entry(raw)
+        if not entry:
+            continue
+        if is_path_entry(entry):
+            paths.add(os.path.normcase(entry).rstrip("\\/"))
+        else:
+            names.add(entry.lower())
+    return paths, names
+
+
+def load_blacklist(config_path=None):
+    path = config_path or _blacklist_config_path()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        entries = [normalize_blacklist_entry(x) for x in data.get("entries", []) if isinstance(x, str)]
+        entries = [x for x in entries if x]
+        enabled = bool(data.get("enabled", True))
+        return enabled, entries
+    except Exception:
+        return True, []
+
+
+def save_blacklist(enabled, entries, config_path=None):
+    path = config_path or _blacklist_config_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"enabled": bool(enabled), "entries": list(entries)}, f, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+
+
+# ----------------------------------------------------------------------------
 # Escaneo
 # ----------------------------------------------------------------------------
 class ScanResult:
@@ -187,15 +252,26 @@ class ScanResult:
         self.dirs = 0
         self.files = 0
         self.errors = 0
+        self.skipped = 0
         self.current = ""
         self.cancel = False
 
 
-def scan(res, roots):
+def scan(res, roots, blacklist=None):
+    bl_paths, bl_names = compile_blacklist(blacklist)
+    has_bl = bool(bl_paths or bl_names)
     parent = {}
     order = []
     res.roots = list(roots)
     for root in roots:
+        if has_bl:
+            rk = os.path.normcase(root).rstrip("\\/")
+            rname = os.path.basename(rk).lower()
+            if rk in bl_paths or (rname and rname in bl_names):
+                res.skipped += 1
+                res.own[root] = 0
+                res.children[root] = []
+                continue
         parent[root] = None
         stack = [root]
         while stack:
@@ -216,6 +292,11 @@ def scan(res, roots):
                             if e.is_dir(follow_symlinks=False):
                                 if attrs & FILE_ATTRIBUTE_REPARSE_POINT:
                                     continue  # junctions/enlaces: evitan contar dos veces
+                                if has_bl:
+                                    if (e.name.lower() in bl_names
+                                            or os.path.normcase(e.path).rstrip("\\/") in bl_paths):
+                                        res.skipped += 1
+                                        continue
                                 parent[e.path] = d
                                 kids.append(e.path)
                                 stack.append(e.path)
@@ -401,6 +482,9 @@ class App(tk.Tk):
         self.maps = {}          # treeview -> {iid: ruta}
         self.clean_entries = {}  # iid -> entrada del catálogo / sintética
         self.dummies = set()
+        bl_enabled, bl_entries = load_blacklist()
+        self.blacklist_enabled = tk.BooleanVar(value=bl_enabled)
+        self.blacklist_entries = bl_entries
 
         style = ttk.Style(self)
         try:
@@ -475,9 +559,15 @@ class App(tk.Tk):
                                           ("Tamaño", "Clasificación", "Qué es / qué hacer"),
                                           (100, 190, 480), "Archivo", 460)
 
+        # Pestaña 4: lista negra
+        self.bl_tab = ttk.Frame(self.nb, padding=10)
+        self.nb.add(self.bl_tab, text="Lista negra")
+        self._build_blacklist_tab(self.bl_tab)
+        self._refresh_blacklist_ui()
+
         ttk.Label(self, padding=(10, 0, 10, 8), foreground="#555",
                   text=("Tamaños = bytes lógicos de los archivos. WinSxS puede verse más grande de lo real (enlaces duros). "
-                        "Doble clic en una fila abre la ubicación. Clic derecho: copiar ruta.")).pack(fill="x")
+                        "Doble clic en una fila abre la ubicación. Clic derecho: copiar ruta o excluir carpeta.")).pack(fill="x")
 
     def _make_tree(self, parent, cols, heads, widths, tree_head, tree_w, selectmode="browse"):
         wrap = ttk.Frame(parent)
@@ -520,6 +610,9 @@ class App(tk.Tk):
         m = tk.Menu(self, tearoff=0)
         m.add_command(label="Abrir en el Explorador", command=lambda: open_location(path))
         m.add_command(label="Copiar ruta", command=lambda: (self.clipboard_clear(), self.clipboard_append(path)))
+        if tree in (self.tree, self.clean_tree) and os.path.isdir(path):
+            m.add_separator()
+            m.add_command(label="Agregar a lista negra", command=lambda p=path: self._add_blacklist_entry(p))
         m.tk_popup(ev.x_root, ev.y_root)
 
     def restart_admin(self):
@@ -543,7 +636,8 @@ class App(tk.Tk):
         self.btn_scan.config(state="disabled")
         self.btn_cancel.config(state="normal")
         self.progress.start(12)
-        self.scan_thread = threading.Thread(target=scan, args=(self.res, roots), daemon=True)
+        active_bl = list(self.blacklist_entries) if self.blacklist_enabled.get() else []
+        self.scan_thread = threading.Thread(target=scan, args=(self.res, roots, active_bl), daemon=True)
         self.scan_thread.start()
         self.after(150, self._poll_scan)
 
@@ -554,7 +648,8 @@ class App(tk.Tk):
     def _poll_scan(self):
         r = self.res
         if self.scan_thread.is_alive():
-            self.status.set(f"Escaneando… {num(r.dirs)} carpetas · {num(r.files)} archivos · {r.current[:100]}")
+            skipped_txt = f" · {num(r.skipped)} omitidas" if r.skipped else ""
+            self.status.set(f"Escaneando… {num(r.dirs)} carpetas · {num(r.files)} archivos{skipped_txt} · {r.current[:100]}")
             self.after(150, self._poll_scan)
         else:
             self._scan_finished()
@@ -567,7 +662,8 @@ class App(tk.Tk):
         if r.cancel:
             self.status.set("Escaneo cancelado.")
             return
-        self.status.set(f"Listo: {num(r.dirs)} carpetas y {num(r.files)} archivos analizados. "
+        skipped_txt = f" · {num(r.skipped)} omitidas por lista negra" if r.skipped else ""
+        self.status.set(f"Listo: {num(r.dirs)} carpetas y {num(r.files)} archivos analizados{skipped_txt}. "
                         f"{num(r.errors)} elementos sin acceso"
                         + ("" if is_admin() else " (ejecutá como administrador para ver más)") + ".")
         self._fill_tree()
@@ -718,6 +814,123 @@ class App(tk.Tk):
             iid = self.files_tree.insert("", "end", text=path,
                                          values=(fmt(size), CAT_LABEL.get(c, ""), note), tags=(c,) if c else ())
             self.maps[self.files_tree][iid] = path
+
+    # ---------- pestaña 4: lista negra ----------
+    def _build_blacklist_tab(self, parent):
+        info = ttk.Label(
+            parent,
+            text=("Las carpetas en esta lista se omiten por completo al escanear para acelerar la búsqueda.\n"
+                  "Podés agregar una ruta exacta (ej. C:\\Windows\\WinSxS) o un nombre de carpeta "
+                  "(ej. node_modules, .git) para ignorarlo en cualquier ubicación."),
+            justify="left",
+        )
+        info.pack(fill="x", pady=(0, 8))
+
+        ctrl = ttk.Frame(parent)
+        ctrl.pack(fill="x", pady=(0, 8))
+        ttk.Checkbutton(
+            ctrl,
+            text="Activar lista negra al escanear",
+            variable=self.blacklist_enabled,
+            command=self._on_blacklist_toggle,
+        ).pack(side="left")
+
+        add_bar = ttk.Frame(parent)
+        add_bar.pack(fill="x", pady=(0, 8))
+        ttk.Label(add_bar, text="Carpeta o ruta:").pack(side="left")
+        self.bl_input = tk.StringVar()
+        entry = ttk.Entry(add_bar, textvariable=self.bl_input)
+        entry.pack(side="left", fill="x", expand=True, padx=6)
+        entry.bind("<Return>", lambda _ev: self._add_blacklist_from_input())
+        ttk.Button(add_bar, text="Agregar", command=self._add_blacklist_from_input).pack(side="left", padx=(0, 4))
+        ttk.Button(add_bar, text="Elegir carpeta…", command=self._browse_blacklist_folder).pack(side="left")
+
+        wrap = ttk.Frame(parent)
+        wrap.pack(fill="both", expand=True)
+        self.bl_tree = ttk.Treeview(wrap, columns=("kind",), selectmode="extended")
+        self.bl_tree.heading("#0", text="Carpeta / Ruta excluida", anchor="w")
+        self.bl_tree.column("#0", width=680, stretch=True)
+        self.bl_tree.heading("kind", text="Tipo de coincidencia", anchor="w")
+        self.bl_tree.column("kind", width=220, stretch=False)
+        vs = ttk.Scrollbar(wrap, orient="vertical", command=self.bl_tree.yview)
+        self.bl_tree.configure(yscrollcommand=vs.set)
+        self.bl_tree.pack(side="left", fill="both", expand=True)
+        vs.pack(side="right", fill="y")
+        self.bl_tree.bind("<Delete>", lambda _ev: self._remove_selected_blacklist())
+
+        bottom = ttk.Frame(parent, padding=(0, 8, 0, 0))
+        bottom.pack(fill="x")
+        self.bl_summary = tk.StringVar(value="")
+        ttk.Label(bottom, textvariable=self.bl_summary, foreground="#555").pack(side="left")
+        ttk.Button(bottom, text="Vaciar lista", command=self._clear_blacklist).pack(side="right")
+        ttk.Button(bottom, text="Quitar seleccionadas", command=self._remove_selected_blacklist).pack(side="right", padx=6)
+
+    def _on_blacklist_toggle(self):
+        save_blacklist(self.blacklist_enabled.get(), self.blacklist_entries)
+        self._refresh_blacklist_ui()
+
+    def _add_blacklist_from_input(self):
+        raw = self.bl_input.get()
+        if self._add_blacklist_entry(raw):
+            self.bl_input.set("")
+
+    def _browse_blacklist_folder(self):
+        folder = filedialog.askdirectory(title="Elegir carpeta para excluir del escaneo")
+        if folder:
+            self._add_blacklist_entry(folder)
+
+    def _add_blacklist_entry(self, raw):
+        entry = normalize_blacklist_entry(raw)
+        if not entry:
+            return False
+        key = os.path.normcase(entry).rstrip("\\/") if is_path_entry(entry) else entry.lower()
+        existing_keys = {
+            os.path.normcase(x).rstrip("\\/") if is_path_entry(x) else x.lower()
+            for x in self.blacklist_entries
+        }
+        if key in existing_keys:
+            self.status.set(f"«{entry}» ya está en la lista negra.")
+            return False
+        self.blacklist_entries.append(entry)
+        save_blacklist(self.blacklist_enabled.get(), self.blacklist_entries)
+        self._refresh_blacklist_ui()
+        self.status.set(f"Agregada a la lista negra: {entry} (aplicará en el próximo escaneo).")
+        return True
+
+    def _remove_selected_blacklist(self):
+        sel = self.bl_tree.selection()
+        if not sel:
+            return
+        to_remove = {self.bl_tree.item(iid, "text") for iid in sel}
+        self.blacklist_entries = [x for x in self.blacklist_entries if x not in to_remove]
+        save_blacklist(self.blacklist_enabled.get(), self.blacklist_entries)
+        self._refresh_blacklist_ui()
+
+    def _clear_blacklist(self):
+        if not self.blacklist_entries:
+            return
+        if not messagebox.askyesno(APP_TITLE, "¿Vaciar toda la lista negra?"):
+            return
+        self.blacklist_entries.clear()
+        save_blacklist(self.blacklist_enabled.get(), self.blacklist_entries)
+        self._refresh_blacklist_ui()
+
+    def _refresh_blacklist_ui(self):
+        self.bl_tree.delete(*self.bl_tree.get_children())
+        for entry in self.blacklist_entries:
+            kind = "Ruta exacta" if is_path_entry(entry) else "Nombre de carpeta (en cualquier lugar)"
+            self.bl_tree.insert("", "end", text=entry, values=(kind,))
+        n = len(self.blacklist_entries)
+        if not self.blacklist_enabled.get():
+            tab_text = "Lista negra (desactivada)"
+            self.bl_summary.set(f"{n} regla(s) configurada(s) — actualmente desactivada.")
+        elif n:
+            tab_text = f"Lista negra ({n})"
+            self.bl_summary.set(f"{n} regla(s) activa(s). Se aplicarán al iniciar el próximo escaneo.")
+        else:
+            tab_text = "Lista negra"
+            self.bl_summary.set("No hay carpetas excluidas.")
+        self.nb.tab(self.bl_tab, text=tab_text)
 
 
 def main():
