@@ -18,6 +18,7 @@ import ctypes
 import glob
 import heapq
 import json
+import json
 import os
 import shutil
 import stat
@@ -26,6 +27,7 @@ import sys
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
 APP_TITLE = "Analizador de espacio en disco"
 
@@ -33,9 +35,9 @@ FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 # Archivos "solo en la nube" (OneDrive, etc.): no ocupan espacio real en el disco
 OFFLINE_MASK = 0x1000 | 0x40000 | 0x400000
 
-TOP_FILES = 300            # cuántos archivos grandes se guardan
+TOP_FILES = 300  # cuántos archivos grandes se guardan
 MIN_FILE_FOR_TOP = 1 << 20  # solo archivos >= 1 MB entran al ranking
-MAX_CHILDREN_SHOWN = 300   # hijos máximos por carpeta en el árbol
+MAX_CHILDREN_SHOWN = 300  # hijos máximos por carpeta en el árbol
 
 CAT_LABEL = {
     "safe": "Se puede borrar",
@@ -70,7 +72,9 @@ def num(x):
     return f"{x:,}".replace(",", ".")
 
 
-CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "AnalizadorEspacio")
+CONFIG_DIR = os.path.join(
+    os.environ.get("APPDATA", os.path.expanduser("~")), "AnalizadorEspacio"
+)
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 
 
@@ -105,7 +109,9 @@ def relaunch_as_admin():
             params = " ".join(f'"{a}"' for a in sys.argv[1:])
         else:
             params = " ".join(f'"{a}"' for a in sys.argv)
-        ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params, None, 1)
+        ctypes.windll.shell32.ShellExecuteW(
+            None, "runas", sys.executable, params, None, 1
+        )
         return True
     except Exception:
         return False
@@ -191,7 +197,11 @@ def remove_path(path):
     try:
         if stat.S_ISDIR(st.st_mode) and not attrs & FILE_ATTRIBUTE_REPARSE_POINT:
             _rmtree(path, on_error)
-        elif stat.S_ISDIR(st.st_mode) or attrs & FILE_ATTRIBUTE_REPARSE_POINT or stat.S_ISLNK(st.st_mode):
+        elif (
+            stat.S_ISDIR(st.st_mode)
+            or attrs & FILE_ATTRIBUTE_REPARSE_POINT
+            or stat.S_ISLNK(st.st_mode)
+        ):
             try:
                 os.rmdir(path)
             except OSError:
@@ -210,10 +220,14 @@ def remove_path(path):
 class SHFILEOPSTRUCTW(ctypes.Structure):
     _pack_ = 8 if ctypes.sizeof(ctypes.c_void_p) == 8 else 1
     _fields_ = [
-        ("hwnd", ctypes.c_void_p), ("wFunc", ctypes.c_uint),
-        ("pFrom", ctypes.c_wchar_p), ("pTo", ctypes.c_wchar_p),
-        ("fFlags", ctypes.c_ushort), ("fAnyOperationsAborted", ctypes.c_int),
-        ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", ctypes.c_wchar_p),
+        ("hwnd", ctypes.c_void_p),
+        ("wFunc", ctypes.c_uint),
+        ("pFrom", ctypes.c_wchar_p),
+        ("pTo", ctypes.c_wchar_p),
+        ("fFlags", ctypes.c_ushort),
+        ("fAnyOperationsAborted", ctypes.c_int),
+        ("hNameMappings", ctypes.c_void_p),
+        ("lpszProgressTitle", ctypes.c_wchar_p),
     ]
 
 
@@ -239,13 +253,20 @@ def blocked_paths():
     g = os.environ.get
     sysdrive = g("SystemDrive", "C:") + "\\"
     prof = g("USERPROFILE", "")
-    vals = [prof, sysdrive + "Users", g("ProgramData", ""), g("LOCALAPPDATA", ""),
-            g("APPDATA", ""), os.path.join(prof, "AppData") if prof else ""]
+    vals = [
+        prof,
+        sysdrive + "Users",
+        g("ProgramData", ""),
+        g("LOCALAPPDATA", ""),
+        g("APPDATA", ""),
+        os.path.join(prof, "AppData") if prof else "",
+    ]
     return {os.path.normcase(v).rstrip("\\/") for v in vals if v}
 
 
 def delete_contents(path):
     """Borra el CONTENIDO de una carpeta (no la carpeta). Ignora lo que esté en uso."""
+
     def on_error(func, p, _exc):
         try:
             os.chmod(p, stat.S_IWRITE)
@@ -263,7 +284,9 @@ def delete_contents(path):
             attrs = getattr(st, "st_file_attributes", 0)
             if e.is_dir(follow_symlinks=False):
                 if attrs & FILE_ATTRIBUTE_REPARSE_POINT:
-                    os.rmdir(e.path)  # junction/symlink: se quita el enlace, no el destino
+                    os.rmdir(
+                        e.path
+                    )  # junction/symlink: se quita el enlace, no el destino
                 else:
                     _rmtree(e.path, on_error)
             else:
@@ -277,19 +300,93 @@ def delete_contents(path):
 
 
 # ----------------------------------------------------------------------------
+# Lista negra (carpetas excluidas del escaneo)
+# ----------------------------------------------------------------------------
+def _blacklist_config_path():
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "AnalizadorEspacio", "lista_negra.json")
+
+
+def normalize_blacklist_entry(raw):
+    """Normaliza una entrada de lista negra (ruta o nombre de carpeta)."""
+    entry = raw.strip().strip('"').strip("'")
+    if not entry:
+        return ""
+    if "\\" in entry or "/" in entry or (len(entry) >= 2 and entry[1] == ":"):
+        norm = os.path.normpath(entry)
+        # Mantener barra final solo si es raíz de unidad (ej. C:\)
+        if len(norm) == 2 and norm[1] == ":":
+            norm += "\\"
+        return norm
+    return entry
+
+
+def is_path_entry(entry):
+    return "\\" in entry or "/" in entry or (len(entry) >= 2 and entry[1] == ":")
+
+
+def compile_blacklist(entries):
+    """Prepara conjuntos O(1) para filtrar rutas exactas y nombres de carpeta."""
+    paths = set()
+    names = set()
+    for raw in entries or ():
+        entry = normalize_blacklist_entry(raw)
+        if not entry:
+            continue
+        if is_path_entry(entry):
+            paths.add(os.path.normcase(entry).rstrip("\\/"))
+        else:
+            names.add(entry.lower())
+    return paths, names
+
+
+def load_blacklist(config_path=None):
+    path = config_path or _blacklist_config_path()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        entries = [
+            normalize_blacklist_entry(x)
+            for x in data.get("entries", [])
+            if isinstance(x, str)
+        ]
+        entries = [x for x in entries if x]
+        enabled = bool(data.get("enabled", True))
+        return enabled, entries
+    except Exception:
+        return True, []
+
+
+def save_blacklist(enabled, entries, config_path=None):
+    path = config_path or _blacklist_config_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(
+                {"enabled": bool(enabled), "entries": list(entries)},
+                f,
+                ensure_ascii=False,
+                indent=2,
+            )
+    except OSError:
+        pass
+
+
+# ----------------------------------------------------------------------------
 # Escaneo
 # ----------------------------------------------------------------------------
 class ScanResult:
     def __init__(self):
         self.roots = []
-        self.total = {}      # ruta -> tamaño total (incluye subcarpetas)
-        self.own = {}        # ruta -> bytes de archivos sueltos directamente en la carpeta
-        self.children = {}   # ruta -> [rutas hijas]
+        self.total = {}  # ruta -> tamaño total (incluye subcarpetas)
+        self.own = {}  # ruta -> bytes de archivos sueltos directamente en la carpeta
+        self.children = {}  # ruta -> [rutas hijas]
         self.top_files = []  # heap de (tamaño, ruta)
         self.node_modules = []
         self.dirs = 0
         self.files = 0
         self.errors = 0
+        self.skipped = 0
         self.skipped = 0
         self.current = ""
         self.cancel = False
@@ -301,6 +398,14 @@ def scan(res, roots, excluded=()):
     order = []
     res.roots = list(roots)
     for root in roots:
+        if has_bl:
+            rk = os.path.normcase(root).rstrip("\\/")
+            rname = os.path.basename(rk).lower()
+            if rk in bl_paths or (rname and rname in bl_names):
+                res.skipped += 1
+                res.own[root] = 0
+                res.children[root] = []
+                continue
         parent[root] = None
         stack = [root]
         while stack:
@@ -327,8 +432,10 @@ def scan(res, roots, excluded=()):
                                 parent[e.path] = d
                                 kids.append(e.path)
                                 stack.append(e.path)
-                                if (e.name.lower() == "node_modules"
-                                        and "node_modules" not in d.lower().split(os.sep)):
+                                if (
+                                    e.name.lower() == "node_modules"
+                                    and "node_modules" not in d.lower().split(os.sep)
+                                ):
                                     res.node_modules.append(e.path)
                             else:
                                 size = 0 if attrs & OFFLINE_MASK else st.st_size
@@ -376,67 +483,253 @@ def build_catalog():
             return
         paths = glob.glob(path) if "*" in path else [path]
         for p in paths:
-            cat.append({
-                "path": p, "key": os.path.normcase(p).rstrip("\\/"),
-                "cat": c, "note": note, "action": action, "listed": listed,
-            })
+            cat.append(
+                {
+                    "path": p,
+                    "key": os.path.normcase(p).rstrip("\\/"),
+                    "cat": c,
+                    "note": note,
+                    "action": action,
+                    "listed": listed,
+                }
+            )
 
     # --- Se pueden borrar (caché y temporales; se recrean solos) ---
-    add(temp, "safe", "Archivos temporales del usuario. Los programas los recrean cuando hace falta.", "delete", True)
-    add(J(win, "Temp"), "safe", "Temporales de Windows. (Necesita administrador para borrar todo.)", "delete", True)
-    add(J(local, "Microsoft", "Windows", "INetCache"), "safe", "Caché de Internet de Windows.", "delete", True)
-    add(J(local, "CrashDumps"), "safe", "Volcados de errores de programas.", "delete", True)
-    add(J(local, "Microsoft", "Windows", "WER"), "safe", "Informes de errores de Windows.", "delete", True)
-    add(J(pdata, "Microsoft", "Windows", "WER"), "safe", "Informes de errores de Windows.", "delete", True)
-    add(J(local, "Microsoft", "Windows", "Explorer"), "safe",
-        "Caché de miniaturas e íconos. Windows la regenera sola.", "delete", True)
+    add(
+        temp,
+        "safe",
+        "Archivos temporales del usuario. Los programas los recrean cuando hace falta.",
+        "delete",
+        True,
+    )
+    add(
+        J(win, "Temp"),
+        "safe",
+        "Temporales de Windows. (Necesita administrador para borrar todo.)",
+        "delete",
+        True,
+    )
+    add(
+        J(local, "Microsoft", "Windows", "INetCache"),
+        "safe",
+        "Caché de Internet de Windows.",
+        "delete",
+        True,
+    )
+    add(
+        J(local, "CrashDumps"),
+        "safe",
+        "Volcados de errores de programas.",
+        "delete",
+        True,
+    )
+    add(
+        J(local, "Microsoft", "Windows", "WER"),
+        "safe",
+        "Informes de errores de Windows.",
+        "delete",
+        True,
+    )
+    add(
+        J(pdata, "Microsoft", "Windows", "WER"),
+        "safe",
+        "Informes de errores de Windows.",
+        "delete",
+        True,
+    )
+    add(
+        J(local, "Microsoft", "Windows", "Explorer"),
+        "safe",
+        "Caché de miniaturas e íconos. Windows la regenera sola.",
+        "delete",
+        True,
+    )
     nav = "Caché del navegador. Cerralo antes. No borra contraseñas ni historial."
     for sub in ("Cache", "Code Cache", "GPUCache"):
-        add(J(local, "Google", "Chrome", "User Data", "*", sub), "safe", "Chrome: " + nav, "delete", True)
-        add(J(local, "Microsoft", "Edge", "User Data", "*", sub), "safe", "Edge: " + nav, "delete", True)
-    add(J(local, "Mozilla", "Firefox", "Profiles", "*", "cache2"), "safe", "Firefox: " + nav, "delete", True)
-    add(J(local, "pip", "Cache"), "safe", "Caché de pip (Python). Se vuelve a descargar si hace falta.", "delete", True)
+        add(
+            J(local, "Google", "Chrome", "User Data", "*", sub),
+            "safe",
+            "Chrome: " + nav,
+            "delete",
+            True,
+        )
+        add(
+            J(local, "Microsoft", "Edge", "User Data", "*", sub),
+            "safe",
+            "Edge: " + nav,
+            "delete",
+            True,
+        )
+    add(
+        J(local, "Mozilla", "Firefox", "Profiles", "*", "cache2"),
+        "safe",
+        "Firefox: " + nav,
+        "delete",
+        True,
+    )
+    add(
+        J(local, "pip", "Cache"),
+        "safe",
+        "Caché de pip (Python). Se vuelve a descargar si hace falta.",
+        "delete",
+        True,
+    )
     add(J(local, "npm-cache"), "safe", "Caché de npm (Node.js).", "delete", True)
     add(J(local, "NuGet", "v3-cache"), "safe", "Caché de NuGet (.NET).", "delete", True)
-    add(J(roam, "discord", "Cache"), "safe", "Caché de Discord. Cerralo antes.", "delete", True)
-    add(J(roam, "discord", "Code Cache"), "safe", "Caché de Discord. Cerralo antes.", "delete", True)
-    add(J(local, "Spotify", "Storage"), "safe", "Canciones en caché de Spotify. Se vuelven a bajar.", "delete", True)
+    add(
+        J(roam, "discord", "Cache"),
+        "safe",
+        "Caché de Discord. Cerralo antes.",
+        "delete",
+        True,
+    )
+    add(
+        J(roam, "discord", "Code Cache"),
+        "safe",
+        "Caché de Discord. Cerralo antes.",
+        "delete",
+        True,
+    )
+    add(
+        J(local, "Spotify", "Storage"),
+        "safe",
+        "Canciones en caché de Spotify. Se vuelven a bajar.",
+        "delete",
+        True,
+    )
 
     # --- Se borran, pero mejor con la herramienta de Windows ---
-    add(J(win, "SoftwareDistribution", "Download"), "tool",
-        "Descargas de Windows Update. Usá Configuración > Sistema > Almacenamiento > Archivos temporales.", None, True)
-    add(sysdrive + "Windows.old", "tool",
-        "Versión anterior de Windows. Se elimina desde Almacenamiento > Archivos temporales (no a mano).", None, True)
-    add(sysdrive + "$Recycle.Bin", "tool", "Papelera de reciclaje. Vaciala con clic derecho sobre su ícono.", None, True)
-    add(J(win, "ServiceProfiles", "NetworkService", "AppData", "Local", "Microsoft", "Windows",
-          "DeliveryOptimization"), "tool",
-        "Caché de Optimización de entrega. Se limpia desde Almacenamiento > Archivos temporales.", None, True)
-    add(J(win, "Minidump"), "tool", "Volcados de pantallazos azules. Se limpian con el Liberador de espacio.", None, True)
+    add(
+        J(win, "SoftwareDistribution", "Download"),
+        "tool",
+        "Descargas de Windows Update. Usá Configuración > Sistema > Almacenamiento > Archivos temporales.",
+        None,
+        True,
+    )
+    add(
+        sysdrive + "Windows.old",
+        "tool",
+        "Versión anterior de Windows. Se elimina desde Almacenamiento > Archivos temporales (no a mano).",
+        None,
+        True,
+    )
+    add(
+        sysdrive + "$Recycle.Bin",
+        "tool",
+        "Papelera de reciclaje. Vaciala con clic derecho sobre su ícono.",
+        None,
+        True,
+    )
+    add(
+        J(
+            win,
+            "ServiceProfiles",
+            "NetworkService",
+            "AppData",
+            "Local",
+            "Microsoft",
+            "Windows",
+            "DeliveryOptimization",
+        ),
+        "tool",
+        "Caché de Optimización de entrega. Se limpia desde Almacenamiento > Archivos temporales.",
+        None,
+        True,
+    )
+    add(
+        J(win, "Minidump"),
+        "tool",
+        "Volcados de pantallazos azules. Se limpian con el Liberador de espacio.",
+        None,
+        True,
+    )
 
     # --- Regenerables, pero revisá antes ---
-    add(J(prof, ".gradle", "caches"), "caution", "Caché de Gradle. Se regenera, pero la próxima compilación tarda más.", None, True)
-    add(J(prof, ".nuget", "packages"), "caution", "Paquetes NuGet. Se re-descargan al compilar.", None, True)
-    add(J(prof, ".m2", "repository"), "caution", "Repositorio local de Maven. Se re-descarga.", None, True)
-    add(J(local, "Docker"), "caution",
-        "Datos de Docker Desktop. Limpiá con 'docker system prune'; no borres a mano.", None, True)
-    add(J(local, "Packages"), "caution",
-        "Datos de apps de la Tienda (y WSL). Revisá desde Configuración > Aplicaciones.")
-    add(J(local), "caution", "Datos locales de programas. Solo las subcarpetas marcadas en verde son seguras.")
-    add(J(roam), "caution", "Configuración y datos de tus programas. Borrar acá suele hacerte perder ajustes.")
-    add(pdata, "caution", "Datos compartidos de programas. Revisá subcarpeta por subcarpeta.")
-    add(sysdrive + "Users", "caution", "Perfiles de usuario. No borres perfiles a mano.")
+    add(
+        J(prof, ".gradle", "caches"),
+        "caution",
+        "Caché de Gradle. Se regenera, pero la próxima compilación tarda más.",
+        None,
+        True,
+    )
+    add(
+        J(prof, ".nuget", "packages"),
+        "caution",
+        "Paquetes NuGet. Se re-descargan al compilar.",
+        None,
+        True,
+    )
+    add(
+        J(prof, ".m2", "repository"),
+        "caution",
+        "Repositorio local de Maven. Se re-descarga.",
+        None,
+        True,
+    )
+    add(
+        J(local, "Docker"),
+        "caution",
+        "Datos de Docker Desktop. Limpiá con 'docker system prune'; no borres a mano.",
+        None,
+        True,
+    )
+    add(
+        J(local, "Packages"),
+        "caution",
+        "Datos de apps de la Tienda (y WSL). Revisá desde Configuración > Aplicaciones.",
+    )
+    add(
+        J(local),
+        "caution",
+        "Datos locales de programas. Solo las subcarpetas marcadas en verde son seguras.",
+    )
+    add(
+        J(roam),
+        "caution",
+        "Configuración y datos de tus programas. Borrar acá suele hacerte perder ajustes.",
+    )
+    add(
+        pdata,
+        "caution",
+        "Datos compartidos de programas. Revisá subcarpeta por subcarpeta.",
+    )
+    add(
+        sysdrive + "Users", "caution", "Perfiles de usuario. No borres perfiles a mano."
+    )
 
     # --- No tocar ---
     add(win, "keep", "Archivos de Windows. No borres nada a mano acá.")
-    add(J(win, "WinSxS"), "keep",
-        "Almacén de componentes. Parte del tamaño es falso (enlaces duros). Solo: DISM /Online /Cleanup-Image /StartComponentCleanup.")
-    add(J(win, "System32"), "keep", "Núcleo de Windows. Borrar acá deja el sistema sin arrancar.")
+    add(
+        J(win, "WinSxS"),
+        "keep",
+        "Almacén de componentes. Parte del tamaño es falso (enlaces duros). Solo: DISM /Online /Cleanup-Image /StartComponentCleanup.",
+    )
+    add(
+        J(win, "System32"),
+        "keep",
+        "Núcleo de Windows. Borrar acá deja el sistema sin arrancar.",
+    )
     add(J(win, "SysWOW64"), "keep", "Núcleo de Windows (32 bits).")
-    add(J(win, "Installer"), "keep", "Instaladores MSI. Si los borrás, no se pueden reparar ni desinstalar programas.")
-    add(pf, "keep", "Programas instalados. Desinstalá desde Configuración > Aplicaciones, nunca borrando la carpeta.")
-    add(pf86, "keep", "Programas instalados (32 bits). Desinstalá desde Configuración > Aplicaciones.")
-    add(sysdrive + "System Volume Information", "keep",
-        "Puntos de restauración. Se ajustan en Protección del sistema > Configurar.")
+    add(
+        J(win, "Installer"),
+        "keep",
+        "Instaladores MSI. Si los borrás, no se pueden reparar ni desinstalar programas.",
+    )
+    add(
+        pf,
+        "keep",
+        "Programas instalados. Desinstalá desde Configuración > Aplicaciones, nunca borrando la carpeta.",
+    )
+    add(
+        pf86,
+        "keep",
+        "Programas instalados (32 bits). Desinstalá desde Configuración > Aplicaciones.",
+    )
+    add(
+        sysdrive + "System Volume Information",
+        "keep",
+        "Puntos de restauración. Se ajustan en Protección del sistema > Configurar.",
+    )
     add(sysdrive + "Recovery", "keep", "Entorno de recuperación de Windows.")
     add(sysdrive + "Boot", "keep", "Arranque del sistema.")
     add(sysdrive + "EFI", "keep", "Arranque del sistema.")
@@ -445,9 +738,15 @@ def build_catalog():
     # --- Tus archivos ---
     add(prof, "personal", "Tu carpeta de usuario.")
     for name, note in (
-        ("Downloads", "Tus descargas: revisá instaladores y archivos viejos. Lo decidís vos."),
-        ("Desktop", "Tu escritorio."), ("Documents", "Tus documentos."),
-        ("Pictures", "Tus fotos."), ("Videos", "Tus videos."), ("Music", "Tu música."),
+        (
+            "Downloads",
+            "Tus descargas: revisá instaladores y archivos viejos. Lo decidís vos.",
+        ),
+        ("Desktop", "Tu escritorio."),
+        ("Documents", "Tus documentos."),
+        ("Pictures", "Tus fotos."),
+        ("Videos", "Tus videos."),
+        ("Music", "Tu música."),
         ("OneDrive", "Tu OneDrive."),
     ):
         add(J(prof, name), "personal", note, None, name == "Downloads")
@@ -456,7 +755,20 @@ def build_catalog():
 
 
 class Classifier:
-    BIG_USER_EXT = {".iso", ".zip", ".rar", ".7z", ".mp4", ".mkv", ".avi", ".mov", ".msi", ".exe", ".img", ".bak"}
+    BIG_USER_EXT = {
+        ".iso",
+        ".zip",
+        ".rar",
+        ".7z",
+        ".mp4",
+        ".mkv",
+        ".avi",
+        ".mov",
+        ".msi",
+        ".exe",
+        ".img",
+        ".bak",
+    }
 
     def __init__(self, catalog):
         self.catalog = catalog
@@ -475,19 +787,47 @@ class Classifier:
 
         if is_file:
             if base == "hiberfil.sys":
-                return "tool", "Hibernación / Inicio rápido. Se quita con 'powercfg /h off' (cmd como admin).", None
+                return (
+                    "tool",
+                    "Hibernación / Inicio rápido. Se quita con 'powercfg /h off' (cmd como admin).",
+                    None,
+                )
             if base in ("pagefile.sys", "swapfile.sys"):
-                return "keep", "Memoria virtual. Se ajusta en Configuración avanzada del sistema; no borrar.", None
+                return (
+                    "keep",
+                    "Memoria virtual. Se ajusta en Configuración avanzada del sistema; no borrar.",
+                    None,
+                )
             if base == "memory.dmp":
-                return "tool", "Volcado de memoria tras un pantallazo azul. Se limpia con el Liberador de espacio.", None
-            if base.endswith(".vhdx") or base.endswith(".vmdk") or base.endswith(".vdi"):
-                return "keep", "Disco virtual (WSL, Docker o máquina virtual). Borrarlo elimina todo su contenido.", None
+                return (
+                    "tool",
+                    "Volcado de memoria tras un pantallazo azul. Se limpia con el Liberador de espacio.",
+                    None,
+                )
+            if (
+                base.endswith(".vhdx")
+                or base.endswith(".vmdk")
+                or base.endswith(".vdi")
+            ):
+                return (
+                    "keep",
+                    "Disco virtual (WSL, Docker o máquina virtual). Borrarlo elimina todo su contenido.",
+                    None,
+                )
             ext = os.path.splitext(base)[1]
             if weak and ext in self.BIG_USER_EXT:
-                return "caution", "Archivo grande tuyo: borralo solo si sabés que ya no lo necesitás.", None
+                return (
+                    "caution",
+                    "Archivo grande tuyo: borralo solo si sabés que ya no lo necesitás.",
+                    None,
+                )
         else:
             if base == "node_modules" and weak:
-                return "caution", "Dependencias de un proyecto. Se regeneran con 'npm install'. Borrá solo de proyectos que no uses.", None
+                return (
+                    "caution",
+                    "Dependencias de un proyecto. Se regeneran con 'npm install'. Borrá solo de proyectos que no uses.",
+                    None,
+                )
         if best:
             return best["cat"], best["note"], best
         return None, "", None
@@ -506,7 +846,7 @@ class App(tk.Tk):
         self.classifier = Classifier(build_catalog())
         self.res = None
         self.scan_thread = None
-        self.maps = {}          # treeview -> {iid: ruta}
+        self.maps = {}  # treeview -> {iid: ruta}
         self.clean_entries = {}  # iid -> entrada del catálogo / sintética
         self.dummies = set()
         self.file_sizes = {}
@@ -515,7 +855,9 @@ class App(tk.Tk):
         self.last_permanent = False
         self.busy = False
         self.blocked = blocked_paths()
-        self.excluded = [p for p in load_config().get("excluded", []) if isinstance(p, str)]
+        self.excluded = [
+            p for p in load_config().get("excluded", []) if isinstance(p, str)
+        ]
 
         style = ttk.Style(self)
         try:
@@ -530,7 +872,11 @@ class App(tk.Tk):
         drives = list_drives()
         sysdrive = os.environ.get("SystemDrive", "C:") + "\\"
         self.mode_var = tk.StringVar(value="drive")  # all | drive | folder
-        self.drive_var = tk.StringVar(value=sysdrive if sysdrive in drives else (drives[0] if drives else sysdrive))
+        self.drive_var = tk.StringVar(
+            value=(
+                sysdrive if sysdrive in drives else (drives[0] if drives else sysdrive)
+            )
+        )
         self.folder_var = tk.StringVar(value="")
         bold = ("Segoe UI", 9, "bold")
 
@@ -543,19 +889,33 @@ class App(tk.Tk):
         src = ttk.Frame(panel)
         src.grid(row=0, column=0, sticky="nsew", padx=(0, 18))
         src.columnconfigure(1, weight=1)
-        ttk.Label(src, text="Qué analizar", font=bold).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 4))
-        ttk.Radiobutton(src, text="Todos los discos fijos", variable=self.mode_var,
-                        value="all").grid(row=1, column=0, columnspan=3, sticky="w")
-        ttk.Radiobutton(src, text="Un disco:", variable=self.mode_var,
-                        value="drive").grid(row=2, column=0, sticky="w", pady=3)
-        self.combo = ttk.Combobox(src, textvariable=self.drive_var, values=drives or [sysdrive],
-                                  state="readonly", width=8)
+        ttk.Label(src, text="Qué analizar", font=bold).grid(
+            row=0, column=0, columnspan=3, sticky="w", pady=(0, 4)
+        )
+        ttk.Radiobutton(
+            src, text="Todos los discos fijos", variable=self.mode_var, value="all"
+        ).grid(row=1, column=0, columnspan=3, sticky="w")
+        ttk.Radiobutton(
+            src, text="Un disco:", variable=self.mode_var, value="drive"
+        ).grid(row=2, column=0, sticky="w", pady=3)
+        self.combo = ttk.Combobox(
+            src,
+            textvariable=self.drive_var,
+            values=drives or [sysdrive],
+            state="readonly",
+            width=8,
+        )
         self.combo.grid(row=2, column=1, sticky="w", padx=6)
         self.combo.bind("<<ComboboxSelected>>", lambda _e: self.mode_var.set("drive"))
-        ttk.Radiobutton(src, text="Una carpeta:", variable=self.mode_var,
-                        value="folder").grid(row=3, column=0, sticky="w")
-        ttk.Entry(src, textvariable=self.folder_var, state="readonly").grid(row=3, column=1, sticky="ew", padx=6)
-        ttk.Button(src, text="Examinar…", command=self.choose_folder).grid(row=3, column=2)
+        ttk.Radiobutton(
+            src, text="Una carpeta:", variable=self.mode_var, value="folder"
+        ).grid(row=3, column=0, sticky="w")
+        ttk.Entry(src, textvariable=self.folder_var, state="readonly").grid(
+            row=3, column=1, sticky="ew", padx=6
+        )
+        ttk.Button(src, text="Examinar…", command=self.choose_folder).grid(
+            row=3, column=2
+        )
 
         # --- columna derecha: carpetas excluidas ---
         exc = ttk.Frame(panel)
@@ -563,8 +923,11 @@ class App(tk.Tk):
         exc.columnconfigure(0, weight=1)
         exc.rowconfigure(1, weight=1)
         ttk.Label(exc, text="Carpetas excluidas (no se analizan)", font=bold).grid(
-            row=0, column=0, columnspan=2, sticky="w", pady=(0, 4))
-        self.excl_list = tk.Listbox(exc, height=4, selectmode="extended", activestyle="none")
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 4)
+        )
+        self.excl_list = tk.Listbox(
+            exc, height=4, selectmode="extended", activestyle="none"
+        )
         sb = ttk.Scrollbar(exc, orient="vertical", command=self.excl_list.yview)
         self.excl_list.configure(yscrollcommand=sb.set)
         self.excl_list.grid(row=1, column=0, sticky="nsew")
@@ -572,7 +935,9 @@ class App(tk.Tk):
         btns = ttk.Frame(exc)
         btns.grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
         ttk.Button(btns, text="Agregar…", command=self.pick_exclusion).pack(side="left")
-        ttk.Button(btns, text="Quitar", command=self.remove_exclusions).pack(side="left", padx=6)
+        ttk.Button(btns, text="Quitar", command=self.remove_exclusions).pack(
+            side="left", padx=6
+        )
         self._refresh_exclusions()
 
         # --- fila inferior: acciones ---
@@ -580,12 +945,19 @@ class App(tk.Tk):
         act.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(10, 0))
         self.btn_scan = ttk.Button(act, text="Escanear", command=self.start_scan)
         self.btn_scan.pack(side="left")
-        self.btn_cancel = ttk.Button(act, text="Cancelar", command=self.cancel_scan, state="disabled")
+        self.btn_cancel = ttk.Button(
+            act, text="Cancelar", command=self.cancel_scan, state="disabled"
+        )
         self.btn_cancel.pack(side="left", padx=6)
-        ttk.Button(act, text="Almacenamiento de Windows",
-                   command=lambda: os.startfile("ms-settings:storagesense")).pack(side="right")
+        ttk.Button(
+            act,
+            text="Almacenamiento de Windows",
+            command=lambda: os.startfile("ms-settings:storagesense"),
+        ).pack(side="right")
         if not is_admin():
-            ttk.Button(act, text="Reiniciar como administrador", command=self.restart_admin).pack(side="right", padx=6)
+            ttk.Button(
+                act, text="Reiniciar como administrador", command=self.restart_admin
+            ).pack(side="right", padx=6)
 
         self.progress = ttk.Progressbar(self, mode="indeterminate")
         self.progress.pack(fill="x", padx=10)
@@ -596,12 +968,17 @@ class App(tk.Tk):
         legend = ttk.Frame(self, padding=(10, 0))
         legend.pack(fill="x")
         for c in ("safe", "tool", "caution", "keep", "personal"):
-            tk.Label(legend, text="■ " + CAT_LABEL[c], fg=CAT_COLOR[c]).pack(side="left", padx=(0, 14))
-        self.btn_delete = ttk.Button(legend, text="Eliminar seleccionado…", command=self.delete_selected)
+            tk.Label(legend, text="■ " + CAT_LABEL[c], fg=CAT_COLOR[c]).pack(
+                side="left", padx=(0, 14)
+            )
+        self.btn_delete = ttk.Button(
+            legend, text="Eliminar seleccionado…", command=self.delete_selected
+        )
         self.btn_delete.pack(side="right")
         self.perm_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(legend, text="Borrar definitivamente (sin Papelera)",
-                        variable=self.perm_var).pack(side="right", padx=10)
+        ttk.Checkbutton(
+            legend, text="Borrar definitivamente (sin Papelera)", variable=self.perm_var
+        ).pack(side="right", padx=10)
 
         self.nb = ttk.Notebook(self)
         self.nb.pack(fill="both", expand=True, padx=10, pady=8)
@@ -609,9 +986,14 @@ class App(tk.Tk):
         # Pestaña 1: explorador
         f1 = ttk.Frame(self.nb)
         self.nb.add(f1, text="Explorador de carpetas")
-        self.tree = self._make_tree(f1, ("size", "pct", "cls", "note"),
-                                    ("Tamaño", "% del padre", "Clasificación", "Qué es / qué hacer"),
-                                    (100, 90, 190, 520), "Carpeta", 330)
+        self.tree = self._make_tree(
+            f1,
+            ("size", "pct", "cls", "note"),
+            ("Tamaño", "% del padre", "Clasificación", "Qué es / qué hacer"),
+            (100, 90, 190, 520),
+            "Carpeta",
+            330,
+        )
         self.tree.bind("<<TreeviewOpen>>", self._on_open)
 
         # Pestaña 2: qué se puede borrar
@@ -620,27 +1002,58 @@ class App(tk.Tk):
         bar = ttk.Frame(f2, padding=(0, 6))
         bar.pack(fill="x")
         self.clean_summary = tk.StringVar(value="")
-        ttk.Label(bar, textvariable=self.clean_summary, font=("Segoe UI", 10, "bold")).pack(side="left")
-        self.btn_clean = ttk.Button(bar, text="Vaciar seleccionadas (solo las verdes)", command=self.clean_selected)
+        ttk.Label(
+            bar, textvariable=self.clean_summary, font=("Segoe UI", 10, "bold")
+        ).pack(side="left")
+        self.btn_clean = ttk.Button(
+            bar,
+            text="Vaciar seleccionadas (solo las verdes)",
+            command=self.clean_selected,
+        )
         self.btn_clean.pack(side="right")
-        ttk.Button(bar, text="Seleccionar todas las verdes", command=self.select_green).pack(side="right", padx=6)
-        self.clean_tree = self._make_tree(f2, ("size", "cls", "note"),
-                                          ("Tamaño", "Clasificación", "Qué es / qué hacer"),
-                                          (100, 190, 560), "Ubicación", 380, selectmode="extended")
+        ttk.Button(
+            bar, text="Seleccionar todas las verdes", command=self.select_green
+        ).pack(side="right", padx=6)
+        self.clean_tree = self._make_tree(
+            f2,
+            ("size", "cls", "note"),
+            ("Tamaño", "Clasificación", "Qué es / qué hacer"),
+            (100, 190, 560),
+            "Ubicación",
+            380,
+            selectmode="extended",
+        )
 
         # Pestaña 3: archivos más grandes
         f3 = ttk.Frame(self.nb)
         self.nb.add(f3, text="Archivos más grandes")
-        self.files_tree = self._make_tree(f3, ("size", "cls", "note"),
-                                          ("Tamaño", "Clasificación", "Qué es / qué hacer"),
-                                          (100, 190, 480), "Archivo", 460)
-        self.tab_trees = {str(f1): self.tree, str(f2): self.clean_tree, str(f3): self.files_tree}
+        self.files_tree = self._make_tree(
+            f3,
+            ("size", "cls", "note"),
+            ("Tamaño", "Clasificación", "Qué es / qué hacer"),
+            (100, 190, 480),
+            "Archivo",
+            460,
+        )
+        self.tab_trees = {
+            str(f1): self.tree,
+            str(f2): self.clean_tree,
+            str(f3): self.files_tree,
+        }
 
-        ttk.Label(self, padding=(10, 0, 10, 8), foreground="#555",
-                  text=("Tamaños = bytes lógicos de los archivos. WinSxS puede verse más grande de lo real (enlaces duros). "
-                        "Doble clic en una fila abre la ubicación. Clic derecho: copiar ruta.")).pack(fill="x")
+        ttk.Label(
+            self,
+            padding=(10, 0, 10, 8),
+            foreground="#555",
+            text=(
+                "Tamaños = bytes lógicos de los archivos. WinSxS puede verse más grande de lo real (enlaces duros). "
+                "Doble clic en una fila abre la ubicación. Clic derecho: copiar ruta o excluir carpeta."
+            ),
+        ).pack(fill="x")
 
-    def _make_tree(self, parent, cols, heads, widths, tree_head, tree_w, selectmode="extended"):
+    def _make_tree(
+        self, parent, cols, heads, widths, tree_head, tree_w, selectmode="extended"
+    ):
         wrap = ttk.Frame(parent)
         wrap.pack(fill="both", expand=True)
         t = ttk.Treeview(wrap, columns=cols, selectmode=selectmode)
@@ -648,7 +1061,12 @@ class App(tk.Tk):
         t.column("#0", width=tree_w, stretch=False)
         for c, h, w in zip(cols, heads, widths):
             t.heading(c, text=h, anchor="w")
-            t.column(c, width=w, anchor="e" if c in ("size", "pct") else "w", stretch=(c == "note"))
+            t.column(
+                c,
+                width=w,
+                anchor="e" if c in ("size", "pct") else "w",
+                stretch=(c == "note"),
+            )
         vs = ttk.Scrollbar(wrap, orient="vertical", command=t.yview)
         t.configure(yscrollcommand=vs.set)
         t.pack(side="left", fill="both", expand=True)
@@ -681,11 +1099,19 @@ class App(tk.Tk):
         if not path:
             return
         m = tk.Menu(self, tearoff=0)
-        m.add_command(label="Abrir en el Explorador", command=lambda: open_location(path))
-        m.add_command(label="Copiar ruta", command=lambda: (self.clipboard_clear(), self.clipboard_append(path)))
+        m.add_command(
+            label="Abrir en el Explorador", command=lambda: open_location(path)
+        )
+        m.add_command(
+            label="Copiar ruta",
+            command=lambda: (self.clipboard_clear(), self.clipboard_append(path)),
+        )
         m.add_separator()
         if os.path.isdir(path):
-            m.add_command(label="Excluir esta carpeta de los análisis", command=lambda: self._exclude_from_menu(path))
+            m.add_command(
+                label="Excluir esta carpeta de los análisis",
+                command=lambda: self._exclude_from_menu(path),
+            )
         m.add_command(label="Eliminar…", command=self.delete_selected)
         m.tk_popup(ev.x_root, ev.y_root)
 
@@ -699,7 +1125,9 @@ class App(tk.Tk):
     def choose_folder(self):
         current = self.folder_var.get()
         initial = current if os.path.isdir(current) else os.path.expanduser("~")
-        path = filedialog.askdirectory(title="Elegí la carpeta a analizar", initialdir=initial, mustexist=True)
+        path = filedialog.askdirectory(
+            title="Elegí la carpeta a analizar", initialdir=initial, mustexist=True
+        )
         if path:
             self.folder_var.set(os.path.normpath(path))
             self.mode_var.set("folder")
@@ -713,7 +1141,9 @@ class App(tk.Tk):
         path = os.path.normpath(path)
         _, tail = os.path.splitdrive(path)
         if tail in ("", "\\", "/"):
-            messagebox.showwarning(APP_TITLE, "No se puede excluir un disco completo. Elegí una carpeta.")
+            messagebox.showwarning(
+                APP_TITLE, "No se puede excluir un disco completo. Elegí una carpeta."
+            )
             return False
         key = os.path.normcase(path)
         if any(os.path.normcase(x) == key for x in self.excluded):
@@ -724,16 +1154,24 @@ class App(tk.Tk):
         return True
 
     def pick_exclusion(self):
-        initial = self.folder_var.get() if self.mode_var.get() == "folder" and os.path.isdir(self.folder_var.get()) \
+        initial = (
+            self.folder_var.get()
+            if self.mode_var.get() == "folder" and os.path.isdir(self.folder_var.get())
             else os.path.expanduser("~")
-        path = filedialog.askdirectory(title="Carpeta a excluir del análisis", initialdir=initial, mustexist=True)
+        )
+        path = filedialog.askdirectory(
+            title="Carpeta a excluir del análisis", initialdir=initial, mustexist=True
+        )
         if path:
             self.add_exclusion(path)
 
     def remove_exclusions(self):
         sel = list(self.excl_list.curselection())
         if not sel:
-            messagebox.showinfo(APP_TITLE, "Seleccioná en la lista las carpetas que querés volver a incluir.")
+            messagebox.showinfo(
+                APP_TITLE,
+                "Seleccioná en la lista las carpetas que querés volver a incluir.",
+            )
             return
         for i in reversed(sel):
             self.excluded.pop(i)
@@ -755,18 +1193,28 @@ class App(tk.Tk):
             roots = [self.drive_var.get()]
         else:
             if not self.folder_var.get():
-                messagebox.showinfo(APP_TITLE, "Elegí una carpeta con «Examinar…» antes de escanear.")
+                messagebox.showinfo(
+                    APP_TITLE, "Elegí una carpeta con «Examinar…» antes de escanear."
+                )
                 return
             roots = [os.path.normpath(self.folder_var.get())]
         missing = [x for x in roots if not os.path.isdir(x)]
         if missing or not roots:
-            messagebox.showerror(APP_TITLE, "La ubicación no existe o no está disponible:\n" +
-                                 "\n".join(missing or ["(ningún disco encontrado)"]))
+            messagebox.showerror(
+                APP_TITLE,
+                "La ubicación no existe o no está disponible:\n"
+                + "\n".join(missing or ["(ningún disco encontrado)"]),
+            )
             return
-        roots = [x for x in roots if not any(self._under(x, ex) for ex in self.excluded)]
+        roots = [
+            x for x in roots if not any(self._under(x, ex) for ex in self.excluded)
+        ]
         if not roots:
-            messagebox.showinfo(APP_TITLE, "Lo que elegiste está dentro de una carpeta excluida. "
-                                           "Sacala de «Exclusiones» para poder analizarla.")
+            messagebox.showinfo(
+                APP_TITLE,
+                "Lo que elegiste está dentro de una carpeta excluida. "
+                "Sacala de «Exclusiones» para poder analizarla.",
+            )
             return
         self.res = ScanResult()
         self.file_sizes = {}
@@ -779,7 +1227,9 @@ class App(tk.Tk):
         self.btn_scan.config(state="disabled")
         self.btn_cancel.config(state="normal")
         self.progress.start(12)
-        self.scan_thread = threading.Thread(target=scan, args=(self.res, roots, list(self.excluded)), daemon=True)
+        self.scan_thread = threading.Thread(
+            target=scan, args=(self.res, roots, list(self.excluded)), daemon=True
+        )
         self.scan_thread.start()
         self.after(150, self._poll_scan)
 
@@ -790,7 +1240,10 @@ class App(tk.Tk):
     def _poll_scan(self):
         r = self.res
         if self.scan_thread.is_alive():
-            self.status.set(f"Escaneando… {num(r.dirs)} carpetas · {num(r.files)} archivos · {r.current[:100]}")
+            skipped_txt = f" · {num(r.skipped)} omitidas" if r.skipped else ""
+            self.status.set(
+                f"Escaneando… {num(r.dirs)} carpetas · {num(r.files)} archivos{skipped_txt} · {r.current[:100]}"
+            )
             self.after(150, self._poll_scan)
         else:
             self._scan_finished()
@@ -803,10 +1256,20 @@ class App(tk.Tk):
         if r.cancel:
             self.status.set("Escaneo cancelado.")
             return
-        self.status.set(f"Listo: {num(r.dirs)} carpetas y {num(r.files)} archivos analizados. "
-                        f"{num(r.errors)} elementos sin acceso"
-                        + ("" if is_admin() else " (ejecutá como administrador para ver más)") + "."
-                        + (f" Se omitieron {num(r.skipped)} carpeta(s) excluida(s)." if r.skipped else ""))
+        skipped_txt = (
+            f" · {num(r.skipped)} omitidas por lista negra" if r.skipped else ""
+        )
+        self.status.set(
+            f"Listo: {num(r.dirs)} carpetas y {num(r.files)} archivos analizados{skipped_txt}. "
+            f"{num(r.errors)} elementos sin acceso"
+            + ("" if is_admin() else " (ejecutá como administrador para ver más)")
+            + "."
+            + (
+                f" Se omitieron {num(r.skipped)} carpeta(s) excluida(s)."
+                if r.skipped
+                else ""
+            )
+        )
         self._fill_tree()
         self._fill_cleanup()
         self._fill_files()
@@ -824,14 +1287,28 @@ class App(tk.Tk):
                     note = f"Carpeta analizada. El disco tiene {fmt(du.free)} libres."
             except OSError:
                 pass
-            self._insert_node("", root, label=root, pct="", note_override=note, root=True)
+            self._insert_node(
+                "", root, label=root, pct="", note_override=note, root=True
+            )
 
-    def _insert_node(self, parent_iid, path, label=None, pct="", note_override=None, root=False):
+    def _insert_node(
+        self, parent_iid, path, label=None, pct="", note_override=None, root=False
+    ):
         r = self.res
         c, note, _ = self.classifier.classify(path)
-        values = (fmt(r.total.get(path, 0)), pct, CAT_LABEL.get(c, ""), note_override if note_override is not None else note)
-        iid = self.tree.insert(parent_iid, "end", text=label or os.path.basename(path) or path,
-                               values=values, tags=(c,) if c else ())
+        values = (
+            fmt(r.total.get(path, 0)),
+            pct,
+            CAT_LABEL.get(c, ""),
+            note_override if note_override is not None else note,
+        )
+        iid = self.tree.insert(
+            parent_iid,
+            "end",
+            text=label or os.path.basename(path) or path,
+            values=values,
+            tags=(c,) if c else (),
+        )
         self.maps[self.tree][iid] = path
         if r.children.get(path):
             d = self.tree.insert(iid, "end", text="…")
@@ -858,13 +1335,26 @@ class App(tk.Tk):
             self._insert_node(iid, p, pct=pct)
         if len(kids) > MAX_CHILDREN_SHOWN:
             rest = sum(r.total.get(p, 0) for p in kids[MAX_CHILDREN_SHOWN:])
-            self.tree.insert(iid, "end", text=f"… {num(len(kids) - MAX_CHILDREN_SHOWN)} carpetas más",
-                             values=(fmt(rest), "", "", ""))
+            self.tree.insert(
+                iid,
+                "end",
+                text=f"… {num(len(kids) - MAX_CHILDREN_SHOWN)} carpetas más",
+                values=(fmt(rest), "", "", ""),
+            )
         own = r.own.get(path, 0)
         if own >= MIN_FILE_FOR_TOP:
             pct = f"{own * 100.0 / parent_total:.1f} %".replace(".", ",")
-            self.tree.insert(iid, "end", text="[archivos sueltos en esta carpeta]",
-                             values=(fmt(own), pct, "", "Archivos directamente dentro de esta carpeta."))
+            self.tree.insert(
+                iid,
+                "end",
+                text="[archivos sueltos en esta carpeta]",
+                values=(
+                    fmt(own),
+                    pct,
+                    "",
+                    "Archivos directamente dentro de esta carpeta.",
+                ),
+            )
 
     # ---------- pestaña 2 ----------
     def _fill_cleanup(self):
@@ -888,37 +1378,67 @@ class App(tk.Tk):
             s = r.total.get(p, 0)
             if s > 0:
                 c, note, _ = self.classifier.classify(p)
-                rows.append((s, {"path": p, "key": os.path.normcase(p), "cat": "caution",
-                                 "note": note, "action": None, "listed": True}))
+                rows.append(
+                    (
+                        s,
+                        {
+                            "path": p,
+                            "key": os.path.normcase(p),
+                            "cat": "caution",
+                            "note": note,
+                            "action": None,
+                            "listed": True,
+                        },
+                    )
+                )
         rows.sort(key=lambda x: -x[0])
 
         deletable = 0
         for size, e in rows:
-            iid = self.clean_tree.insert("", "end", text=e["path"],
-                                         values=(fmt(size), CAT_LABEL[e["cat"]], e["note"]), tags=(e["cat"],))
+            iid = self.clean_tree.insert(
+                "",
+                "end",
+                text=e["path"],
+                values=(fmt(size), CAT_LABEL[e["cat"]], e["note"]),
+                tags=(e["cat"],),
+            )
             self.maps[self.clean_tree][iid] = self.actual_paths.get(e["key"], e["path"])
             self.clean_entries[iid] = (e, size)
         self._update_clean_summary()
 
     def select_green(self):
-        greens = [i for i, (e, _) in self.clean_entries.items()
-                  if e["action"] == "delete" and self.clean_tree.exists(i)]
+        greens = [
+            i
+            for i, (e, _) in self.clean_entries.items()
+            if e["action"] == "delete" and self.clean_tree.exists(i)
+        ]
         self.clean_tree.selection_set(greens)
 
     def clean_selected(self):
         sel = [i for i in self.clean_tree.selection() if i in self.clean_entries]
-        todo = [(i, *self.clean_entries[i]) for i in sel if self.clean_entries[i][0]["action"] == "delete"]
+        todo = [
+            (i, *self.clean_entries[i])
+            for i in sel
+            if self.clean_entries[i][0]["action"] == "delete"
+        ]
         skipped = len(sel) - len(todo)
         if not todo:
-            messagebox.showinfo(APP_TITLE, "Seleccioná al menos una fila verde («Se puede borrar»).\n"
-                                           "Las demás se hacen con las herramientas de Windows o a criterio tuyo.")
+            messagebox.showinfo(
+                APP_TITLE,
+                "Seleccioná al menos una fila verde («Se puede borrar»).\n"
+                "Las demás se hacen con las herramientas de Windows o a criterio tuyo.",
+            )
             return
         total = sum(s for _, _, s in todo)
-        msg = (f"Se va a vaciar el contenido de {len(todo)} carpeta(s) (≈ {fmt(total)}).\n\n"
-               "Conviene cerrar antes navegadores, Discord y Spotify para liberar más. "
-               "Lo que esté en uso se saltea. Los archivos NO van a la Papelera.\n\n¿Continuar?")
+        msg = (
+            f"Se va a vaciar el contenido de {len(todo)} carpeta(s) (≈ {fmt(total)}).\n\n"
+            "Conviene cerrar antes navegadores, Discord y Spotify para liberar más. "
+            "Lo que esté en uso se saltea. Los archivos NO van a la Papelera.\n\n¿Continuar?"
+        )
         if skipped:
-            msg = f"({skipped} fila(s) no borrables desde acá se van a ignorar)\n\n" + msg
+            msg = (
+                f"({skipped} fila(s) no borrables desde acá se van a ignorar)\n\n" + msg
+            )
         if not messagebox.askyesno(APP_TITLE, msg):
             return
         if self.busy:
@@ -959,8 +1479,11 @@ class App(tk.Tk):
         self.busy = False
         self.btn_clean.config(state="normal")
         self.status.set(f"Listo. Se liberaron ≈ {fmt(freed)}.")
-        messagebox.showinfo(APP_TITLE, f"Se liberaron ≈ {fmt(freed)}.\n\n"
-                                       "Lo que quedó es porque estaba en uso o requiere administrador.")
+        messagebox.showinfo(
+            APP_TITLE,
+            f"Se liberaron ≈ {fmt(freed)}.\n\n"
+            "Lo que quedó es porque estaba en uso o requiere administrador.",
+        )
 
     # ---------- eliminar carpeta / archivo ----------
     @staticmethod
@@ -981,10 +1504,17 @@ class App(tk.Tk):
             return "Es una carpeta base de Windows o de tu perfil: borrarla rompe programas y configuraciones."
         c, note, _ = self.classifier.classify(path, is_file=os.path.isfile(path))
         if c == "keep":
-            return "Es una parte crítica del sistema o de los programas instalados. " + note
+            return (
+                "Es una parte crítica del sistema o de los programas instalados. "
+                + note
+            )
         for e in self.classifier.catalog:
             if e["cat"] == "keep" and e["key"].startswith(np_ + os.sep):
-                return "Contiene carpetas críticas del sistema (por ejemplo «" + os.path.basename(e["path"]) + "»)."
+                return (
+                    "Contiene carpetas críticas del sistema (por ejemplo «"
+                    + os.path.basename(e["path"])
+                    + "»)."
+                )
         return None
 
     def delete_selected(self):
@@ -997,18 +1527,25 @@ class App(tk.Tk):
             if p and p not in paths:
                 paths.append(p)
         if not paths:
-            messagebox.showinfo(APP_TITLE, "Primero seleccioná una carpeta o un archivo de la lista.")
+            messagebox.showinfo(
+                APP_TITLE, "Primero seleccioná una carpeta o un archivo de la lista."
+            )
             return
         # si hay una carpeta y algo dentro de ella, alcanza con la carpeta
-        paths = [p for p in paths if not any(q != p and self._under(p, q) for q in paths)]
+        paths = [
+            p for p in paths if not any(q != p and self._under(p, q) for q in paths)
+        ]
 
         ok, blocked = [], []
         for p in paths:
             why = self.protection_reason(p)
             (blocked if why else ok).append((p, why))
         if not ok:
-            messagebox.showwarning(APP_TITLE, "Esto está protegido y no se puede eliminar desde el programa:\n\n" +
-                                   "\n".join(f"• {p}\n   {w}" for p, w in blocked[:5]))
+            messagebox.showwarning(
+                APP_TITLE,
+                "Esto está protegido y no se puede eliminar desde el programa:\n\n"
+                + "\n".join(f"• {p}\n   {w}" for p, w in blocked[:5]),
+            )
             return
 
         items, cats = [], set()
@@ -1023,12 +1560,18 @@ class App(tk.Tk):
         lines = [f"• {p}  ({fmt(sz)})" for p, sz in items[:6]]
         if len(items) > 6:
             lines.append(f"… y {len(items) - 6} más")
-        msg = f"¿Eliminar {len(items)} elemento(s) (≈ {fmt(total)})?\n\n" + "\n".join(lines) + "\n\n"
+        msg = (
+            f"¿Eliminar {len(items)} elemento(s) (≈ {fmt(total)})?\n\n"
+            + "\n".join(lines)
+            + "\n\n"
+        )
         if permanent:
             msg += "Se eliminará DEFINITIVAMENTE: no pasa por la Papelera y no se puede deshacer."
         else:
-            msg += ("Se enviará a la Papelera de reciclaje. El espacio se libera recién cuando la vacíes "
-                    "(lo que sea demasiado grande para la Papelera puede eliminarse directamente).")
+            msg += (
+                "Se enviará a la Papelera de reciclaje. El espacio se libera recién cuando la vacíes "
+                "(lo que sea demasiado grande para la Papelera puede eliminarse directamente)."
+            )
         if "personal" in cats:
             msg += "\n\nAtención: incluye archivos tuyos."
         if "tool" in cats:
@@ -1047,7 +1590,9 @@ class App(tk.Tk):
         self.btn_delete.config(state="disabled")
         self.status.set("Eliminando…")
         self.del_results = []
-        self.del_thread = threading.Thread(target=self._delete_worker, args=(items, permanent), daemon=True)
+        self.del_thread = threading.Thread(
+            target=self._delete_worker, args=(items, permanent), daemon=True
+        )
         self.del_thread.start()
         self.after(250, self._poll_delete)
 
@@ -1081,12 +1626,20 @@ class App(tk.Tk):
         if self.last_permanent:
             self.status.set(f"Se eliminaron ≈ {fmt(freed)} definitivamente.")
         else:
-            self.status.set(f"Se enviaron ≈ {fmt(freed)} a la Papelera. Vaciala para recuperar el espacio.")
+            self.status.set(
+                f"Se enviaron ≈ {fmt(freed)} a la Papelera. Vaciala para recuperar el espacio."
+            )
         if failed:
-            detail = "\n".join(f"• {p}\n   {e or 'En uso o sin permisos.'}" for p, e in failed[:5])
-            messagebox.showwarning(APP_TITLE, "No se pudo eliminar por completo:\n\n" + detail +
-                                   "\n\nProbá cerrar los programas que lo usen o ejecutar como administrador. "
-                                   "Los tamaños de esas carpetas quedaron actualizados con lo que sobró.")
+            detail = "\n".join(
+                f"• {p}\n   {e or 'En uso o sin permisos.'}" for p, e in failed[:5]
+            )
+            messagebox.showwarning(
+                APP_TITLE,
+                "No se pudo eliminar por completo:\n\n"
+                + detail
+                + "\n\nProbá cerrar los programas que lo usen o ejecutar como administrador. "
+                "Los tamaños de esas carpetas quedaron actualizados con lo que sobró.",
+            )
 
     def _shrink_dir(self, path, removed, new_total=None):
         """Resta `removed` bytes a todas las carpetas que contienen `path`."""
@@ -1125,10 +1678,20 @@ class App(tk.Tk):
             r.total[path] = remaining
 
         # ranking de archivos grandes y carpetas node_modules
-        r.top_files = [t for t in r.top_files if not self._under(t[1], path) or os.path.lexists(t[1])]
+        r.top_files = [
+            t
+            for t in r.top_files
+            if not self._under(t[1], path) or os.path.lexists(t[1])
+        ]
         heapq.heapify(r.top_files)
-        r.node_modules = [p for p in r.node_modules if not self._under(p, path) or os.path.lexists(p)]
-        for p in [p for p in self.file_sizes if self._under(p, path) and not os.path.lexists(p)]:
+        r.node_modules = [
+            p for p in r.node_modules if not self._under(p, path) or os.path.lexists(p)
+        ]
+        for p in [
+            p
+            for p in self.file_sizes
+            if self._under(p, path) and not os.path.lexists(p)
+        ]:
             self.file_sizes.pop(p, None)
 
         # sacar las filas de las tres listas
@@ -1174,23 +1737,34 @@ class App(tk.Tk):
         walk("", None)
 
     def _update_clean_summary(self):
-        deletable = sum(size for e, size in self.clean_entries.values() if e["action"] == "delete")
-        self.clean_summary.set(f"Podés liberar ahora desde acá: {fmt(deletable)}  "
-                               f"(el resto son pistas para hacerlo con herramientas de Windows)")
+        deletable = sum(
+            size for e, size in self.clean_entries.values() if e["action"] == "delete"
+        )
+        self.clean_summary.set(
+            f"Podés liberar ahora desde acá: {fmt(deletable)}  "
+            f"(el resto son pistas para hacerlo con herramientas de Windows)"
+        )
 
     # ---------- pestaña 3 ----------
     def _fill_files(self):
         for size, path in sorted(self.res.top_files, reverse=True):
             c, note, _ = self.classifier.classify(path, is_file=True)
-            iid = self.files_tree.insert("", "end", text=path,
-                                         values=(fmt(size), CAT_LABEL.get(c, ""), note), tags=(c,) if c else ())
+            iid = self.files_tree.insert(
+                "",
+                "end",
+                text=path,
+                values=(fmt(size), CAT_LABEL.get(c, ""), note),
+                tags=(c,) if c else (),
+            )
             self.maps[self.files_tree][iid] = path
             self.file_sizes[path] = size
 
 
 def main():
     try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # texto nítido en pantallas HiDPI
+        ctypes.windll.shcore.SetProcessDpiAwareness(
+            1
+        )  # texto nítido en pantallas HiDPI
     except Exception:
         pass
     App().mainloop()
