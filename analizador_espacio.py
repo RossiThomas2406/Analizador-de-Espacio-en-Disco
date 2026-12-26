@@ -387,7 +387,6 @@ class ScanResult:
         self.files = 0
         self.errors = 0
         self.skipped = 0
-        self.skipped = 0
         self.current = ""
         self.cancel = False
 
@@ -398,14 +397,11 @@ def scan(res, roots, excluded=()):
     order = []
     res.roots = list(roots)
     for root in roots:
-        if has_bl:
-            rk = os.path.normcase(root).rstrip("\\/")
-            rname = os.path.basename(rk).lower()
-            if rk in bl_paths or (rname and rname in bl_names):
-                res.skipped += 1
-                res.own[root] = 0
-                res.children[root] = []
-                continue
+        if ex and os.path.normcase(root).rstrip("\\/") in ex:
+            res.skipped += 1
+            res.own[root] = 0
+            res.children[root] = []
+            continue
         parent[root] = None
         stack = [root]
         while stack:
